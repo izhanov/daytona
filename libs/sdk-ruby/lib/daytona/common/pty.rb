@@ -61,6 +61,7 @@ module Daytona
     # @param session_id [String] Session ID of the PTY session
     # @param handle_resize [Proc, nil] Optional callback for resizing the PTY
     # @param handle_kill [Proc, nil] Optional callback for killing the PTY
+    # rubocop:disable Metrics/MethodLength
     def initialize(websocket, session_id:, handle_resize: nil, handle_kill: nil)
       @websocket = websocket
       @session_id = session_id
@@ -69,10 +70,13 @@ module Daytona
       @exit_code = nil
       @error = nil
       @logger = Sdk.logger
+      @mutex = Thread::Mutex.new
+      @cond = Thread::ConditionVariable.new
 
       @status = Status::INIT
       subscribe
     end
+    # rubocop:enable Metrics/MethodLength
 
     # Check if connected to the PTY session
     #
@@ -85,13 +89,17 @@ module Daytona
     # @return [void]
     # @raise [Daytona::Sdk::Error] If connection timeout is exceeded
     def wait_for_connection(timeout: DEFAULT_TIMEOUT)
-      return if status == Status::CONNECTED
+      deadline = Time.now + timeout
+      @mutex.synchronize do
+        until @status == Status::CONNECTED
+          remaining = deadline - Time.now
+          break if remaining <= 0
 
-      start_time = Time.now
+          @cond.wait(@mutex, remaining)
+        end
 
-      sleep(SLEEP_INTERVAL) until status == Status::CONNECTED || (Time.now - start_time) > timeout
-
-      raise Sdk::Error, 'PTY connection timeout' unless status == Status::CONNECTED
+        raise Sdk::Error, 'PTY connection timeout' unless status == Status::CONNECTED
+      end
     end
 
     # Send input to the PTY session
@@ -127,19 +135,28 @@ module Daytona
     #
     # @param on_data [Proc, nil] Optional callback to handle output data
     # @return [Daytona::PtyResult] Result containing exit code and error information
+    # rubocop:disable Metrics/MethodLength
     def wait(timeout: nil, &on_data)
       timeout ||= Float::INFINITY
-      return unless status == Status::CONNECTED
-
-      start_time = Time.now
       add_observer(on_data, :call) if on_data
 
-      sleep(SLEEP_INTERVAL) while status == Status::CONNECTED && (Time.now - start_time) <= timeout
+      @mutex.synchronize do
+        return unless @status == Status::CONNECTED
+
+        deadline = Time.now + timeout
+        while @status == Status::CONNECTED
+          remaining = deadline - Time.now
+          break if remaining <= 0
+
+          @cond.wait(@mutex, remaining)
+        end
+      end
 
       PtyResult.new(exit_code:, error:)
     ensure
       delete_observer(on_data) if on_data
     end
+    # rubocop:enable Metrics/MethodLength
 
     # @yieldparam [WebSocket::Frame::Data]
     # @return [void]
@@ -180,6 +197,14 @@ module Daytona
     attr_reader :logger
 
     # @return [void]
+    def synchronize
+      @mutex.synchronize do
+        yield
+        @cond.broadcast
+      end
+    end
+
+    # @return [void]
     def subscribe
       websocket.on(:open, &method(:on_websocket_open))
       websocket.on(:close, &method(:on_websocket_close))
@@ -190,14 +215,14 @@ module Daytona
     # @return [void]
     def on_websocket_open
       logger.debug('[Websocket] open')
-      @status = Status::OPEN
+      synchronize { @status = Status::OPEN }
     end
 
     # @param error [Object, Nil]
     # @return [void]
     def on_websocket_close(error)
       logger.debug("[Websocket] close: #{error.inspect}")
-      @status = Status::CLOSED
+      synchronize { @status = Status::CLOSED }
     end
 
     # @param error [WebSocket::Frame::Incoming::Client]
@@ -218,7 +243,7 @@ module Daytona
     def on_websocket_error(error)
       logger.debug("[Websocket] error: #{error.inspect}")
       logger.debug("[Websocket] error: #{error.class}")
-      @status = Status::ERROR
+      synchronize { @status = Status::ERROR }
     end
 
     # @param message [WebSocket::Frame::Incoming::Client]
@@ -243,11 +268,13 @@ module Daytona
       case data[:status]
       when WebSocketControlStatus::CONNECTED
         logger.debug('[control] connected')
-        @status = Status::CONNECTED
+        synchronize { @status = Status::CONNECTED }
       when WebSocketControlStatus::ERROR
         logger.debug("[control] error: #{error.inspect}")
-        @status = Status::ERROR
-        @error = data.fetch(:error, 'Unknown connection error')
+        synchronize do
+          @status = Status::ERROR
+          @error = data.fetch(:error, 'Unknown connection error')
+        end
       else
         websocket.close
         raise Sdk::Error, "Received invalid control message status: #{data[:status]}"
@@ -258,9 +285,10 @@ module Daytona
     # @return [void]
     def process_websocket_close_message(message)
       data = JSON.parse(message.data.to_s, symbolize_names: true)
-      @exit_code = data.fetch(:exitCode, nil)
-      @error = data.fetch(:exitReason, nil)
-
+      synchronize do
+        @exit_code = data.fetch(:exitCode, nil)
+        @error = data.fetch(:exitReason, nil)
+      end
       disconnect
     rescue JSON::ParserError, TypeError
       nil
