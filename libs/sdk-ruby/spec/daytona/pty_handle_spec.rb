@@ -3,41 +3,41 @@
 
 # frozen_string_literal: true
 
-RSpec.describe Daytona::PtyHandle do
-  class FakePtyWebSocket
-    attr_reader :handlers
-    attr_reader :sent_messages
-    attr_reader :close_calls
+class FakePtyWebSocket
+  attr_reader :handlers
+  attr_reader :sent_messages
+  attr_reader :close_calls
 
-    def initialize(open: true)
-      @open = open
-      @handlers = Hash.new { |hash, key| hash[key] = [] }
-      @sent_messages = []
-      @close_calls = 0
-    end
-
-    def on(event, &block)
-      handlers[event] << block
-    end
-
-    def emit(event, payload = nil)
-      handlers[event].each { |handler| payload.nil? ? handler.call : handler.call(payload) }
-    end
-
-    def open?
-      @open
-    end
-
-    def send(data)
-      @sent_messages << data
-    end
-
-    def close
-      @close_calls += 1
-      @open = false
-    end
+  def initialize(open: true)
+    @open = open
+    @handlers = Hash.new { |hash, key| hash[key] = [] }
+    @sent_messages = []
+    @close_calls = 0
   end
 
+  def on(event, &block)
+    handlers[event] << block
+  end
+
+  def emit(event, payload = nil)
+    handlers[event].each { |handler| payload.nil? ? handler.call : handler.call(payload) }
+  end
+
+  def open?
+    @open
+  end
+
+  def send(data)
+    @sent_messages << data
+  end
+
+  def close
+    @close_calls += 1
+    @open = false
+  end
+end
+
+RSpec.describe Daytona::PtyHandle do
   let(:websocket) { FakePtyWebSocket.new }
   let(:resize_handler) { proc { |pty_size| "#{pty_size.cols}x#{pty_size.rows}" } }
   let(:kill_handler) { proc { :killed } }
@@ -88,6 +88,30 @@ RSpec.describe Daytona::PtyHandle do
 
       expect { handle.wait_for_connection(timeout: 0) }
         .to raise_error(Daytona::Sdk::Error, /PTY connection timeout/)
+    end
+
+    it 'returns immediately when status is already connected' do
+      handle.instance_variable_set(:@status, Daytona::PtyHandle::Status::CONNECTED)
+
+      expect { handle.wait_for_connection(timeout: 2) }.not_to raise_error
+    end
+
+    it 'wakes all concurrent waiters on a single connected message' do
+      cond = handle.instance_variable_get(:@cond)
+      entered = Queue.new
+      allow(cond).to receive(:wait).and_wrap_original do |original, *args|
+        entered << true
+        original.call(*args)
+      end
+
+      threads = Array.new(3) do
+        Thread.new { handle.wait_for_connection(timeout: 1.0) }
+      end
+
+      3.times { entered.pop }
+      websocket.emit(:message, double(type: :text, data: '{"type":"control","status":"connected"}'))
+
+      expect { threads.each { |t| t.join(1.0) || raise('waiter did not wake') } }.not_to raise_error
     end
   end
 
@@ -168,6 +192,29 @@ RSpec.describe Daytona::PtyHandle do
 
       expect(chunks).to eq(['hello'])
     end
+
+    it 'returns when a control error message changes the status' do
+      Thread.new do
+        sleep 0.01
+        handle.send(:process_websocket_control_message, { status: 'error', error: 'oops' })
+      end
+
+      result = handle.wait(timeout: 1.0)
+
+      expect(result.error).to eq('oops')
+      expect(result.exit_code).to be_nil
+    end
+
+    it 'returns when the websocket close event fires' do
+      Thread.new do
+        sleep 0.01
+        websocket.emit(:close, 'closed')
+      end
+
+      result = handle.wait(timeout: 1.0)
+
+      expect(result).not_to be_nil
+    end
   end
 
   describe '#each' do
@@ -185,7 +232,7 @@ RSpec.describe Daytona::PtyHandle do
         websocket.emit(:message, double(type: :close, data: '{"exitCode":0}'))
       end
 
-      handle.each { |data| chunks << data }
+      handle.each { |data| chunks << data } # rubocop:disable Style/MapIntoArray
 
       expect(chunks).to eq(%w[chunk-1 chunk-2])
     end
