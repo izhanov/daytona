@@ -425,6 +425,28 @@ module Daytona
       connect_pty_session(response.session_id)
     end
 
+    def create_pty_async_session(id:, cwd: nil, envs: nil, pty_size: nil)
+      response = toolbox_api.create_pty_session(
+        DaytonaToolboxApiClient::PtyCreateRequest.new(
+          id:,
+          cwd:,
+          envs:,
+          cols: pty_size&.cols,
+          rows: pty_size&.rows,
+          lazy_start: true
+        )
+      )
+
+      preview_link = get_preview_link.call(WS_PORT)
+
+      PtyAsyncSession.new(
+        id: response.session_id,
+        uri: URI.parse(preview_link.url),
+        headers: toolbox_api.api_client.default_headers.dup.merge(
+          'X-Daytona-Preview-Token' => preview_link.token
+        )
+      )
+    end
     # Connects to an existing PTY session in the Sandbox.
     #
     # Establishes a WebSocket connection to an existing PTY session, allowing you to
